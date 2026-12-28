@@ -111,3 +111,30 @@ def test_embed_query_returns_vector() -> None:
     vec = embedder.embed_query("how does routing work")
     assert vec.shape == (_DIM,)
     assert vec.dtype == np.float32
+
+
+def test_model_property_loads_the_encoder_lazily(monkeypatch) -> None:
+    import glowfin.models as models
+
+    encoder = FakeEncoder()
+    calls: list[tuple[str, int]] = []
+
+    def fake_load(model_name: str, dimension: int) -> FakeEncoder:
+        calls.append((model_name, dimension))
+        return encoder
+
+    monkeypatch.setattr(models, "load_embedder", fake_load)
+    embedder = CodeEmbedder(model_name="fake/model", dimension=_DIM)
+    assert calls == []
+    assert embedder.model is encoder
+    assert embedder.model is encoder
+    assert calls == [("fake/model", _DIM)]
+
+
+def test_embed_reports_progress_for_missed_chunks() -> None:
+    chunks = [_chunk(f"f{i}", f"return {i}") for i in range(3)]
+    embedder = CodeEmbedder(dimension=_DIM, model=FakeEncoder())
+    events: list[tuple[int, int]] = []
+    result = embedder.embed(chunks, on_progress=lambda done, total: events.append((done, total)))
+    assert result.shape == (3, _DIM)
+    assert events == [(3, 3)]

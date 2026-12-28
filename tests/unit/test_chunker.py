@@ -7,10 +7,11 @@ from glowfin.ingestion.chunker import (
     chunk_header,
     count_tokens,
     doc_summary,
+    name_text,
     search_text,
 )
 from glowfin.ingestion.documents import parse_document
-from glowfin.ingestion.parser import TreeSitterParser
+from glowfin.ingestion.parser import Definition, ParsedFile, TreeSitterParser
 
 
 def _chunks(source: str, language: str = "python", **kwargs: int) -> list:
@@ -198,3 +199,53 @@ def test_doc_summary_is_the_first_sentence_without_markers() -> None:
     assert doc_summary("# Retry with backoff") == "Retry with backoff"
     assert doc_summary("") == ""
     assert len(doc_summary("// " + "word " * 100)) <= 204
+
+
+def test_header_of_an_unnamed_document_chunk_uses_the_file_name() -> None:
+    parsed = parse_document("notes/guide.txt", "hello world\n", "text")
+    chunks = SemanticChunker(min_tokens=1).chunk_file(parsed)
+    assert len(chunks) == 1
+    assert chunks[0].symbol_name == ""
+    assert chunk_header(chunks[0]).startswith("notes/guide.txt: guide.txt (")
+
+
+def test_chunk_file_returns_no_chunks_for_an_empty_file() -> None:
+    assert SemanticChunker().chunk_file(ParsedFile("empty.py", "python", [])) == []
+
+
+def test_merging_unnamed_pieces_keeps_the_first_piece_metadata() -> None:
+    parsed = ParsedFile(
+        "notes.txt",
+        "text",
+        ["first line", "second line"],
+        definitions=[
+            Definition("", "module", 1, 1),
+            Definition("", "module", 2, 2),
+        ],
+    )
+    chunks = SemanticChunker(min_tokens=1, merge_tokens=128).chunk_file(parsed)
+    assert len(chunks) == 1
+    assert chunks[0].body == "first line\nsecond line"
+    assert chunks[0].symbol_name == ""
+    assert chunks[0].symbol_type == "module"
+
+
+def test_overlapping_definitions_do_not_produce_overlapping_chunks() -> None:
+    parsed = ParsedFile(
+        "overlap.py",
+        "python",
+        ["# a", "# b", "# c", "# d", "# e"],
+        definitions=[
+            Definition("outer", "function", 1, 5),
+            Definition("inner", "function", 2, 3),
+        ],
+    )
+    chunks = SemanticChunker(min_tokens=1, merge_tokens=0).chunk_file(parsed)
+    assert [(c.symbol_name, c.start_line, c.end_line) for c in chunks] == [("outer", 1, 5)]
+
+
+def test_name_text_uses_the_file_stem_and_symbol_name() -> None:
+    (chunk,) = _chunks("def add(a, b):\n    return a + b\n", merge_tokens=0)
+    text = name_text(chunk)
+    assert "add" in text
+    assert "mod" in text

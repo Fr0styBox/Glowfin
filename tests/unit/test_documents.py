@@ -86,3 +86,81 @@ def test_categories() -> None:
     assert category("yaml") == "config"
     assert category("python") == "code"
     assert category("sql") == "code"
+
+
+def test_pubspec_yaml_keeps_the_package_name_in_the_name_signature() -> None:
+    parsed = parse_document("app/pubspec.yaml", "name: demo_app\ndescription: demo\n", "yaml")
+    signatures = {section.name: section.signature for section in parsed.walk()}
+    assert signatures == {"name": "name: demo_app", "description": "description"}
+
+
+def test_pubspec_yaml_ignores_invalid_yaml_and_invalid_package_names() -> None:
+    broken = parse_document("pubspec.yaml", "name: [unclosed\n", "yaml")
+    assert {d.name: d.signature for d in broken.walk()} == {"name": "name"}
+
+    hyphenated = parse_document("pubspec.yaml", "name: bad-name\n", "yaml")
+    assert {d.name: d.signature for d in hyphenated.walk()} == {"name": "name"}
+
+
+def test_rst_sections_handle_underlines_and_an_overline_at_the_top() -> None:
+    content = "=====\nTitle\n=====\n\nBody\n\nSection\n-------\nText\n"
+    assert _sections(content, "rst") == [("", 1, 5), ("Section", 7, 9)]
+
+
+def test_indented_keys_without_keys_and_with_a_comment_before_the_first_key() -> None:
+    assert _sections("# only a comment\n", "yaml") == []
+    assert _sections("# comment\nname: x\n", "yaml") == [("", 1, 1), ("name", 2, 2)]
+
+
+def test_json_keys_create_sections_and_nested_children() -> None:
+    content = '{\n  "name": "x",\n  "nested": {\n    "flag": true\n  }\n}\n'
+    assert _sections(content, "json") == [
+        ("", 1, 1),
+        ("name", 2, 2),
+        ("nested", 3, 6),
+        ("nested.flag", 4, 6),
+    ]
+
+
+def test_makefile_target_on_the_first_line_has_no_empty_leading_section() -> None:
+    assert _sections("test:\n\tpytest\n", "make") == [("test", 1, 2)]
+
+
+def test_sql_create_view_and_alter_statements_keep_their_line_spans() -> None:
+    content = (
+        "CREATE TABLE users (\n"
+        "  id INTEGER\n"
+        ");\n"
+        "\n"
+        "CREATE OR REPLACE VIEW active_users AS\n"
+        "SELECT * FROM users;\n"
+        "\n"
+        "ALTER TABLE users ADD COLUMN name TEXT;\n"
+    )
+    parsed = parse_document("schema.sql", content, "sql")
+    assert [(d.name, d.kind, d.start_line, d.end_line) for d in parsed.definitions] == [
+        ("users", "table", 1, 3),
+        ("active_users", "view", 5, 6),
+        ("users", "table", 8, 8),
+    ]
+
+
+def test_notebook_invalid_json_and_json_without_cells_have_no_sections() -> None:
+    assert parse_document("broken.ipynb", "not json", "notebook").definitions == []
+    assert parse_document("list.ipynb", "[]", "notebook").definitions == []
+    assert parse_document("empty.ipynb", '{"metadata": {}}', "notebook").definitions == []
+
+
+def test_notebook_skips_cells_without_source_and_stops_when_the_source_line_is_gone() -> None:
+    notebook = {
+        "cells": [
+            {"cell_type": "markdown", "metadata": {}},
+            {"cell_type": "code", "source": "x = 1"},
+            {"cell_type": "code", "source": ["y = 2"]},
+        ]
+    }
+    content = json.dumps(notebook, separators=(",", ":"))
+    parsed = parse_document("compact.ipynb", content, "notebook")
+    assert [(d.name, d.kind, d.start_line, d.end_line) for d in parsed.definitions] == [
+        ("cell 2", "cell", 1, 1)
+    ]

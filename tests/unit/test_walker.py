@@ -199,3 +199,107 @@ def test_walker_skips_minified_files_outside_git(tmp_path: Path) -> None:
     _write(tmp_path, "src/vendor.bundle.js", _MINIFIED)
     paths = {f.path for f in GitWalker(tmp_path).walk()}
     assert paths == {"src/app.js"}
+
+
+def test_detect_language_handles_dockerfile_variants_text_docs_and_disabled_docs() -> None:
+    assert walker.detect_language("Dockerfile.dev") == "dockerfile"
+    assert walker.detect_language("service.dockerfile") == "dockerfile"
+    assert walker.detect_language("README.txt") == "text"
+    assert walker.detect_language("notes.txt") is None
+    assert walker.detect_language("README") == "text"
+    assert walker.detect_language("CONTRIBUTING") == "text"
+    assert walker.detect_language("config.json") == "json"
+    assert walker.detect_language("app.py", include_docs=False) == "python"
+    assert walker.detect_language("README.md", include_docs=False) is None
+
+
+def test_walker_requires_a_directory(tmp_path: Path) -> None:
+    target = tmp_path / "missing"
+    with pytest.raises(NotADirectoryError, match="Not a directory"):
+        GitWalker(target)
+    file_path = tmp_path / "file.py"
+    file_path.write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(NotADirectoryError):
+        GitWalker(file_path)
+
+
+def test_walker_language_whitelist_applies_only_to_code(tmp_path: Path) -> None:
+    _write(tmp_path, "app.py", "x = 1\n")
+    _write(tmp_path, "web.js", "const x = 1;\n")
+    _write(tmp_path, "README.md", "# Demo\n")
+    paths = {f.path for f in GitWalker(tmp_path, languages={"python"}).walk()}
+    assert paths == {"app.py", "README.md"}
+
+
+def test_walker_skips_oversized_notebook_json_and_code_and_binary_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(walker, "MAX_NOTEBOOK_BYTES", 3)
+    monkeypatch.setattr(walker, "MAX_JSON_BYTES", 3)
+    monkeypatch.setattr(walker, "MAX_FILE_BYTES", 3)
+    _write(tmp_path, "notebook.ipynb", "01234")
+    _write(tmp_path, "settings.json", '{"a":1}')
+    _write(tmp_path, "app.py", "x = 1\n")
+    (tmp_path / "binary.py").write_bytes(b"a\x00b")
+    assert list(GitWalker(tmp_path).walk()) == []
+
+
+def test_unignored_files_warns_and_continues_when_git_exclude_cannot_be_copied(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exclude = git_repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("scratch.py\n", encoding="utf-8")
+
+    def fail_copy(src: object, dst: object) -> None:
+        raise OSError("denied")
+
+    monkeypatch.setattr(walker.shutil, "copyfile", fail_copy)
+    listing = walker._unignored_files(git_repo, git_repo)
+    assert "app/main.py" in listing
+
+
+def test_is_hidden_uses_git_files_nested_checkouts_and_glowfinignore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(walker, "git_files", lambda root: None)
+    (tmp_path / ".glowfinignore").write_text("secret.py\n", encoding="utf-8")
+    assert walker.is_hidden(tmp_path, "secret.py") is True
+    assert walker.is_hidden(tmp_path, "public.py") is False
+
+    listing = {tmp_path: ["sub/"], tmp_path / "sub": ["file.py"]}
+    monkeypatch.setattr(walker, "git_files", lambda root: listing.get(root))
+    assert walker.is_hidden(tmp_path, "sub/file.py") is False
+
+    missing = {tmp_path: ["sub/"], tmp_path / "sub": []}
+    monkeypatch.setattr(walker, "git_files", lambda root: missing.get(root))
+    assert walker.is_hidden(tmp_path, "sub/secret.py") is True
+
+
+def test_is_hidden_with_real_git_repo(git_repo: Path) -> None:
+    assert walker.is_hidden(git_repo, "build/out.py") is True
+    assert walker.is_hidden(git_repo, "app/main.py") is False
+
+
+def test_iter_repo_files_skips_ignored_parents_in_a_git_checkout(git_repo: Path) -> None:
+    _write(git_repo, "top.py", "x = 1\n")
+    _write(git_repo, ".glowfinignore", "app/\n")
+    paths = {f.path for f in GitWalker(git_repo, include_docs=False).walk()}
+    assert paths == {"top.py"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra privileges on Windows")
+def test_walker_skips_symlinks_in_git_and_filesystem_walks(
+    git_repo: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    _write(git_repo, "template.py", "x = 1\n")
+    (git_repo / "link.py").symlink_to(git_repo / "app" / "main.py")
+    subprocess.run(["git", "-C", str(git_repo), "add", "link.py"], check=True)
+    git_paths = {f.path for f in GitWalker(git_repo, include_docs=False).walk()}
+    assert "template.py" in git_paths
+    assert "link.py" not in git_paths
+
+    plain = tmp_path_factory.mktemp("plain")
+    _write(plain, "app.py", "x = 1\n")
+    (plain / "link.py").symlink_to(plain / "app.py")
+    assert {f.path for f in GitWalker(plain, include_docs=False).walk()} == {"app.py"}
